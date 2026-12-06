@@ -11,9 +11,52 @@
  
  #include <sound/core.h>             /* HDA struct snd_card */
  
-@@ -1361,4 +1365,85 @@
-     nv_uvm_resume_P2P(pUuid);
+@@ -1444,6 +1448,152 @@
  #endif
+ }
+ 
++static int
++nv_cmp170hx_retrain_to_gen(struct pci_dev *gpu,
++                           struct pci_dev *upstream,
++                           u16 target_gen,
++                           int max_polls,
++                           u16 *out_status)
++{
++    u16 gpu_ctl2, upstream_ctl2, upstream_ctl, link_status = 0;
++    int ret, attempt;
++
++    ret = pcie_capability_read_word(gpu, PCI_EXP_LNKCTL2, &gpu_ctl2);
++    if (ret)
++        return ret;
++    ret = pcie_capability_read_word(upstream, PCI_EXP_LNKCTL2, &upstream_ctl2);
++    if (ret)
++        return ret;
++    gpu_ctl2 = (gpu_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS);
++    upstream_ctl2 = (upstream_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS);
++    ret = pcie_capability_write_word(gpu, PCI_EXP_LNKCTL2, gpu_ctl2);
++    if (ret)
++        return ret;
++    ret = pcie_capability_write_word(upstream, PCI_EXP_LNKCTL2, upstream_ctl2);
++    if (ret)
++        return ret;
++    ret = pcie_capability_read_word(upstream, PCI_EXP_LNKCTL, &upstream_ctl);
++    if (ret)
++        return ret;
++    ret = pcie_capability_write_word(upstream, PCI_EXP_LNKCTL,
++                                     upstream_ctl | PCI_EXP_LNKCTL_RL);
++    if (ret)
++        return ret;
++
++    for (attempt = 0; attempt < max_polls; attempt++)
++    {
++        msleep(100);
++        ret = pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &link_status);
++        if (!ret && ((link_status & PCI_EXP_LNKSTA_CLS) >= target_gen))
++            break;
++    }
++    if (out_status != NULL)
++        *out_status = link_status;
++    return ret;
 +}
 +
 +static void
@@ -23,9 +66,11 @@
 +    struct pci_dev *gpu = nvl->pci_dev;
 +    struct pci_dev *upstream;
 +    void __iomem *bar0;
-+    u16 gpu_ctl2, upstream_ctl2, upstream_ctl, link_status = 0;
-+    u32 cya0, link_config;
-+    int ret, attempt;
++    void __iomem *fuse;
++    u16 link_status = 0;
++    u32 cya0, link_config, pl_rate, xve_ovr;
++    u32 opt_gen23 = 1U, opt_gen3 = 1U;
++    int ret;
 +
 +    if ((gpu == NULL) ||
 +        ((gpu->device != 0x20c2) && (gpu->device != 0x2082)))
@@ -38,6 +83,18 @@
 +                      "CMP Gen2: no upstream PCIe bridge; skipping link retrain\n");
 +        return;
 +    }
++
++    if (pci_resource_len(gpu, 0) >= 0x821000)
++    {
++        fuse = ioremap(pci_resource_start(gpu, 0) + 0x820000, 0x1000);
++        if (fuse != NULL)
++        {
++            opt_gen23 = readl(fuse + 0x57c);
++            opt_gen3 = readl(fuse + 0x580);
++            iounmap(fuse);
++        }
++    }
++
 +    bar0 = ioremap(pci_resource_start(gpu, 0), 0x90000);
 +    if (bar0 == NULL)
 +    {
@@ -45,6 +102,37 @@
 +                      "CMP Gen2: cannot map BAR0; skipping link retrain\n");
 +        return;
 +    }
++
++    if ((opt_gen23 == 0U) && (opt_gen3 == 0U))
++    {
++        if (pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &link_status) == 0 &&
++            (link_status & PCI_EXP_LNKSTA_CLS) >= PCI_EXP_LNKSTA_CLS_5_0GB)
++        {
++            iounmap(bar0);
++            NV_DEV_PRINTF(NV_DBG_INFO, nv,
++                          "CMP Gen4: PCIe link already trained to Gen%u (status=0x%04x); keeping link\n",
++                          link_status & PCI_EXP_LNKSTA_CLS, link_status);
++            return;
++        }
++        /* Fallback only if GSP-RM somehow left an unlocked GPU at Gen1 */
++        cya0 = readl(bar0 + 0x8c2c0);
++        writel(cya0 & ~(1U << 2), bar0 + 0x8c2c0);
++        link_config = readl(bar0 + 0x8c040);
++        writel((link_config & ~0x000c0000U) | (2U << 18), bar0 + 0x8c040);
++        writel(0x00000006U, bar0 + 0x8872c);
++        (void)readl(bar0 + 0x8872c);
++        iounmap(bar0);
++        msleep(50);
++
++        ret = nv_cmp170hx_retrain_to_gen(gpu, upstream, PCI_EXP_LNKCTL2_TLS_5_0GT, 20, &link_status);
++        if (ret)
++            goto capability_error;
++        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                      "CMP Gen4: Gen1 fallback trained Gen%u (status=0x%04x)\n",
++                      link_status & PCI_EXP_LNKSTA_CLS, link_status);
++        return;
++    }
++
 +    cya0 = readl(bar0 + 0x8c2c0);
 +    writel(cya0 & ~(1U << 2), bar0 + 0x8c2c0);
 +    link_config = readl(bar0 + 0x8c040);
@@ -53,39 +141,15 @@
 +    (void)readl(bar0 + 0x8872c);
 +    iounmap(bar0);
 +    msleep(50);
-+    ret = pcie_capability_read_word(gpu, PCI_EXP_LNKCTL2, &gpu_ctl2);
-+    if (ret)
-+        goto capability_error;
-+    ret = pcie_capability_read_word(upstream, PCI_EXP_LNKCTL2, &upstream_ctl2);
-+    if (ret)
-+        goto capability_error;
-+    gpu_ctl2 = (gpu_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_5_0GT;
-+    upstream_ctl2 = (upstream_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_5_0GT;
-+    ret = pcie_capability_write_word(gpu, PCI_EXP_LNKCTL2, gpu_ctl2);
-+    if (ret)
-+        goto capability_error;
-+    ret = pcie_capability_write_word(upstream, PCI_EXP_LNKCTL2, upstream_ctl2);
-+    if (ret)
-+        goto capability_error;
-+    ret = pcie_capability_read_word(upstream, PCI_EXP_LNKCTL, &upstream_ctl);
-+    if (ret)
-+        goto capability_error;
-+    ret = pcie_capability_write_word(upstream, PCI_EXP_LNKCTL,
-+                                     upstream_ctl | PCI_EXP_LNKCTL_RL);
-+    if (ret)
-+        goto capability_error;
 +
-+    for (attempt = 0; attempt < 20; attempt++)
++    ret = nv_cmp170hx_retrain_to_gen(gpu, upstream, PCI_EXP_LNKCTL2_TLS_5_0GT, 20, &link_status);
++    if (ret)
++        goto capability_error;
++    if ((link_status & PCI_EXP_LNKSTA_CLS) >= PCI_EXP_LNKSTA_CLS_5_0GB)
 +    {
-+        msleep(100);
-+        ret = pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &link_status);
-+        if (!ret &&
-+            ((link_status & PCI_EXP_LNKSTA_CLS) >= PCI_EXP_LNKSTA_CLS_5_0GB))
-+        {
-+            NV_DEV_PRINTF(NV_DBG_INFO, nv, "CMP Gen2: PCIe link trained to Gen%u\n",
-+                          link_status & PCI_EXP_LNKSTA_CLS);
-+            return;
-+        }
++        NV_DEV_PRINTF(NV_DBG_INFO, nv, "CMP Gen2: PCIe link trained to Gen%u\n",
++                      link_status & PCI_EXP_LNKSTA_CLS);
++        return;
 +    }
 +
 +    NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
@@ -95,9 +159,12 @@
 +capability_error:
 +    NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
 +                  "CMP Gen2: PCIe capability access failed (%d); skipping link retrain\n", ret);
- }
- 
-@@ -1530,6 +1624,8 @@
++}
++
+ void nv_set_init_on_probe(nv_state_t *nv)
+ {
+     nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+@@ -1682,6 +1832,8 @@
          nv->flags |= NV_FLAG_PERSISTENT_SW_STATE;
      }
  

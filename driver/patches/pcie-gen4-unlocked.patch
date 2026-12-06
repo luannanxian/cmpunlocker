@@ -1,0 +1,68 @@
+--- a/src/nvidia/arch/nvalloc/unix/src/osinit.c
++++ b/src/nvidia/arch/nvalloc/unix/src/osinit.c
+@@ -208,6 +208,17 @@
+                 NV_REG_STR_RM_PCIE_LINK_SPEED, data);
+     }
+ 
++    if (osReadRegistryDword(NULL,
++                NV_REG_STR_RM_PCIE_LINK_SPEED, &data) != NV_OK)
++    {
++        data = DRF_DEF(_REG_STR, _RM_PCIE, _LINK_SPEED_ALLOW_GEN2, _ENABLE) |
++               DRF_DEF(_REG_STR, _RM_PCIE, _LINK_SPEED_ALLOW_GEN3, _ENABLE) |
++               DRF_DEF(_REG_STR, _RM_PCIE, _LINK_SPEED_ALLOW_GEN4, _ENABLE);
++
++        osWriteRegistryDword(NULL,
++                NV_REG_STR_RM_PCIE_LINK_SPEED, data);
++    }
++
+     if (!(osReadRegistryDword(NULL,
+                 NV_REG_INITIALIZE_SYSTEM_MEMORY_ALLOCATIONS,
+                 &data) == NV_OK) || data)
+--- a/src/nvidia/src/kernel/gpu/bif/kernel_bif.c
++++ b/src/nvidia/src/kernel/gpu/bif/kernel_bif.c
+@@ -796,6 +796,45 @@
+     pKernelBif->setProperty(pKernelBif, PDB_PROP_KBIF_PCIE_GEN4_CAPABLE,
+                             pStaticInfo->bPcieGen4Capable);
+ 
++    {
++        NvU32 cmpDevId = pGpu->idInfo.PCIDeviceID >> 16;
++        if (cmpDevId == 0x20C2U || cmpDevId == 0x2082U)
++        {
++            NvU32 optGen23 = GPU_REG_RD32(pGpu, 0x0082057cU);
++            NvU32 optGen3  = GPU_REG_RD32(pGpu, 0x00820580U);
++            if ((optGen23 == 0U) && (optGen3 == 0U))
++            {
++                static const NvU32 gen4Targets[] = {
++                    NV2080_CTRL_BUS_SET_PCIE_SPEED_16000MBPS,
++                    NV2080_CTRL_BUS_SET_PCIE_SPEED_8000MBPS,
++                    NV2080_CTRL_BUS_SET_PCIE_SPEED_5000MBPS,
++                };
++                NvU32 startIdx = pStaticInfo->bPcieGen4Capable ? 0U : 1U;
++                NvU32 ti;
++                for (ti = startIdx; ti < 3U; ti++)
++                {
++                    NV2080_CTRL_BUS_SET_PCIE_SPEED_PARAMS spd;
++                    NV_STATUS spStatus;
++                    NvU32 curGen;
++                    portMemSet(&spd, 0, sizeof(spd));
++                    spd.busSpeed = gen4Targets[ti];
++                    spStatus = pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
++                                               NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED, &spd, sizeof(spd));
++                    curGen = (GPU_REG_RD32(pGpu, 0x00088088U) >> 16) & 0xFU;
++                    if ((spStatus == NV_OK) && (curGen >= gen4Targets[ti]))
++                    {
++                        NV_PRINTF(LEVEL_ERROR,
++                                  "CMP Gen4: GSP-RM trained PCIe Gen%u (bPcieGen4Capable=%u)\n",
++                                  curGen, pStaticInfo->bPcieGen4Capable);
++                        break;
++                    }
++                    NV_PRINTF(LEVEL_ERROR,
++                              "CMP Gen4: BUS_SET_PCIE_SPEED(gen=%u) status=0x%x curGen=%u\n",
++                              gen4Targets[ti], spStatus, curGen);
++                }
++            }
++        }
++    }
+     pKernelBif->setProperty(pKernelBif, PDB_PROP_KBIF_IS_C2C_LINK_UP,
+                             pStaticInfo->bIsC2CLinkUp);
+     pKernelBif->setProperty(pKernelBif, PDB_PROP_KBIF_DEVICE_IS_MULTIFUNCTION,

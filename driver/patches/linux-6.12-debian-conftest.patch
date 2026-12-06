@@ -1,0 +1,10 @@
+diff --git a/kernel-open/conftest.sh b/kernel-open/conftest.sh
+--- a/kernel-open/conftest.sh
++++ b/kernel-open/conftest.sh
+@@ -78,7 +78,7 @@ test_header_presence() {
+     # output (which goes to stdout, just like the rest of this file).
+
+-    TEST_CFLAGS="-E -M -I${NVIDIA_OOT_PATH}/include $CFLAGS"
++    TEST_CFLAGS="-E -M -I${NVIDIA_OOT_PATH}/include -include ${SOURCES}/include/linux/kconfig.h $CFLAGS"
+
+     file="$1"

@@ -13,6 +13,21 @@ TARBALL="${BUILD_ROOT}/${SRC_NAME}.tar.gz"
 TARBALL_URL="https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/${VERSION}.tar.gz"
 KVER="$(uname -r)"
 KSRC="/lib/modules/${KVER}/build"
+# Debian splits the kernel headers into a common source tree and an
+# architecture/output tree.  NVIDIA's conftest.sh needs the common tree in
+# SYSSRC, while Kbuild still needs the generated files and Module.symvers from
+# the arch-specific tree in SYSOUT.  Without this split, conftest tests for
+# vm_fault_t/mmap_lock/scatterlist all fail and the 615 driver is compiled
+# against a false API surface.
+KERNEL_SOURCES="${KSRC}"
+KERNEL_OUTPUT="${KSRC}"
+if [[ ! -d "${KSRC}/include/linux" ]]; then
+    COMMON_CANDIDATE="${KSRC%-amd64}-common"
+    if [[ -d "${COMMON_CANDIDATE}/include/linux" && -d "${KSRC}/include/generated" ]]; then
+        KERNEL_SOURCES="${COMMON_CANDIDATE}"
+        KERNEL_OUTPUT="${KSRC}"
+    fi
+fi
 INSTALL_MOD_DIR="/lib/modules/${KVER}/updates/cmpunlocker"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -39,13 +54,14 @@ version_supported() {
 [[ -n "${VERSION}" ]] || die "No driver version set (driver/VERSION empty and CMPUNLOCKER_DRIVER_VERSION unset)"
 version_supported "${VERSION}" || die "Unsupported driver version '${VERSION}' (supported: ${SUPPORTED_VERSIONS[*]})"
 [[ -d "${PATCH_DIR}" ]] || die "Missing patches directory: ${PATCH_DIR}"
-[[ -d "${KSRC}" ]] || die "Kernel headers not found at ${KSRC}. Install linux-headers-${KVER} (or kernel-devel)."
+[[ -d "${KERNEL_SOURCES}" && -d "${KERNEL_OUTPUT}" ]] || die "Kernel headers not found for ${KVER}. Install linux-headers-${KVER} (or kernel-devel)."
 command -v python3 &>/dev/null || die "python3 is required to apply the card memory profile"
 python3 -c "import yaml" 2>/dev/null || die "python3 PyYAML is required to read common/constants.yaml (apt install python3-yaml)"
 command -v sha256sum &>/dev/null || die "sha256sum is required"
 info "Building against open-gpu-kernel-modules ${VERSION}"
 
 PATCH_ORDER=(
+    linux-6.12-debian-conftest.patch
     sec2-postbl-plm-ss-cfg.patch
     booter-verify.patch
     late-pma.patch
@@ -54,12 +70,14 @@ PATCH_ORDER=(
     persistent-sw-state.patch
     pcie-gen2.patch
     pcie-gen2-probe-retrain.patch
+    pcie-gen4-unlocked.patch
     name-string.patch
     bar1-resize-unlock.patch
     cmp-sku-mask.patch
     ecc-enable.patch
     ecc-fbpa-static.patch
     ecc-reporting.patch
+    fb-geometry-80g.patch
 )
 PATCH_FILES=()
 for name in "${PATCH_ORDER[@]}"; do
@@ -197,7 +215,15 @@ if command -v ccache &>/dev/null; then
     CC_CMD="ccache gcc"
     info "ccache detected — compiler output will be cached for faster rebuilds"
 fi
-make -j"${JOBS}" modules SYSSRC="${KSRC}" CC="${CC_CMD}"
+MAKE_ARGS=(modules SYSSRC="${KERNEL_SOURCES}" SYSOUT="${KERNEL_OUTPUT}" CC="${CC_CMD}")
+# GCC's builtin headers (notably stdarg.h) are hidden by the kernel's
+# -nostdinc conftest flags on Debian 13.  Pass the compiler include directory
+# explicitly so the conftest and module builds use the same header set.
+GCC_INCLUDE="$(gcc -print-file-name=include 2>/dev/null || true)"
+if [[ -d "${GCC_INCLUDE}" ]]; then
+    MAKE_ARGS+=(KCFLAGS="${KCFLAGS:-} -isystem ${GCC_INCLUDE}")
+fi
+make -j"${JOBS}" "${MAKE_ARGS[@]}"
 ok "Modules built"
 if command -v ccache &>/dev/null; then
     ccache -s 2>/dev/null | sed 's/^/  /' || true
@@ -219,6 +245,16 @@ done
 
 depmod -a "${KVER}"
 ok "depmod complete"
+
+# Installing a new module and loading it are intentionally separate actions.
+# The default is install-only so a mixed multi-GPU host can be cold-rebooted
+# after the operator has reviewed the exact module and blacklist state.
+if [[ "${CMPUNLOCKER_LOAD_MODULES:-0}" != "1" ]]; then
+    warn "Modules installed but not loaded (set CMPUNLOCKER_LOAD_MODULES=1 to load on a running host)"
+    info "Cold reboot is required before validating nvidia-smi"
+    exit 0
+fi
+
 rebuild_initramfs() {
     if command -v update-initramfs &>/dev/null; then
         info "Rebuilding initramfs (update-initramfs)..."

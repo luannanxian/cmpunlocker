@@ -1,6 +1,6 @@
 --- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-@@ -4942,6 +4942,260 @@
+@@ -4942,6 +4942,271 @@
                        devId);
          }
  
@@ -28,6 +28,8 @@
 +            NvU32 statBefore = GPU_REG_RD32(pGpu, PCIE_GEN2_LINK_CTRL_STATUS_ADDR);
 +            NvU32 vsecDev = GPU_REG_RD32(pGpu, PCIE_GEN2_VSEC_DEVICE_ADDR);
 +            NvU32 vsecHier = GPU_REG_RD32(pGpu, PCIE_GEN2_VSEC_HIERARCHY_ADDR);
++            NvU32 optGen23 = GPU_REG_RD32(pGpu, PCIE_GEN2_OPT_GEN23_ADDR);
++            NvU32 optGen3 = GPU_REG_RD32(pGpu, PCIE_GEN2_OPT_GEN3_ADDR);
 +            NV_PRINTF(LEVEL_ERROR,
 +                      "SEC2_DEBUG: PCIe pre  CAP=0x%08x CAP2=0x%08x LC2=0x%08x PL=0x%08x "
 +                      "STAT=0x%08x VSEC dev=0x%08x hier=0x%08x OPT=%08x/%08x/%08x "
@@ -40,8 +42,8 @@
 +                      statBefore,
 +                      vsecDev,
 +                      vsecHier,
-+                      GPU_REG_RD32(pGpu, PCIE_GEN2_OPT_GEN23_ADDR),
-+                      GPU_REG_RD32(pGpu, PCIE_GEN2_OPT_GEN3_ADDR),
++                      optGen23,
++                      optGen3,
 +                      GPU_REG_RD32(pGpu, PCIE_GEN2_OPT_MAGIC_ADDR),
 +                      GPU_REG_RD32(pGpu, PCIE_GEN2_XP3G_STATUS_BASE),
 +                      GPU_REG_RD32(pGpu, PCIE_GEN2_XP3G_OVR_BASE),
@@ -51,6 +53,14 @@
 +                      GPU_REG_RD32(pGpu, PCIE_GEN2_XP3G_VAL_BASE + 0xCU),
 +                      PCIE_LINK_SPEED_OF(statBefore));
 +
++            if ((optGen23 == 0U) && (optGen3 == 0U))
++            {
++                NV_PRINTF(LEVEL_ERROR,
++                          "SEC2_DEBUG: PCIe fuses already unlocked (CAP=0x%08x OPT=%08x/%08x); skipping Gen2 clamp\n",
++                          capBefore, optGen23, optGen3);
++            }
++            else
++            {
 +            {
 +                static const struct { NvU32 addr; NvU32 value; const char *name; } xp3gTable[] = {
 +                    { 0x0008e1b0U, 0xffffffffU, "XP3G_PLM" },
@@ -233,6 +243,7 @@
 +                          "SEC2_DEBUG: PCIe XVE_OVR@8872c=0x%08x; skip mid-boot retrain\n",
 +                          GPU_REG_RD32(pGpu, 0x0008872cU));
 +            }
++            }
 +
 +            NvU32 statAfter = GPU_REG_RD32(pGpu, PCIE_GEN2_LINK_CTRL_STATUS_ADDR);
 +            NV_PRINTF(LEVEL_ERROR,
@@ -263,7 +274,7 @@
          {
 --- a/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
-@@ -611,6 +611,44 @@
+@@ -611,6 +611,55 @@
          }
      }
  
@@ -272,6 +283,16 @@
 +        NvU32 lateDevId = pGpu->idInfo.PCIDeviceID >> 16;
 +        if ((lateDevId == 0x20C2 || lateDevId == 0x2082) && status == NV_OK)
 +        {
++            NvU32 optGen23Late = GPU_REG_RD32(pGpu, 0x0082057cU);
++            NvU32 optGen3Late = GPU_REG_RD32(pGpu, 0x00820580U);
++            if ((optGen23Late == 0U) && (optGen3Late == 0U))
++            {
++                NV_PRINTF(LEVEL_ERROR,
++                          "SEC2_DEBUG: PCIe late fuses already unlocked (OPT=%08x/%08x); skipping Gen2 clamp\n",
++                          optGen23Late, optGen3Late);
++            }
++            else
++            {
 +            #define PCIE_GEN2_PRIV_MISC_1_ADDR_LATE     0x0008841cU
 +            #define PCIE_GEN2_PRIV_MISC_1_GEN2_EN_LATE  ((1U << 11) | (1U << 13))
 +            #define PCIE_GEN2_PRIV_MISC_1_GEN2_VAL_LATE ((1U << 12) | (1U << 14))
@@ -301,6 +322,7 @@
 +                NV_PRINTF(LEVEL_ERROR,
 +                          "SEC2_DEBUG: PCIe XVE_OVR late=0x%08x\n",
 +                          GPU_REG_RD32(pGpu, 0x0008872cU));
++            }
 +            }
 +        }
 +    }
