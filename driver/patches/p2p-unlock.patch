@@ -1,14 +1,61 @@
-# Trap-31 Mailbox P2P unlock for CMP 170HX (10de:20c2 / 10de:2082) on open-gpu-kernel-modules 615.71.09.
+# Trap-31 Mailbox P2P unlock for CMP 170HX (10de:20c2 / 10de:2082) and
+# fuse-converted A100 80GB PCIe (10de:20b5 where 0x00821030 != 0 && 0x0013affc != 0xffffffff)
+# on open-gpu-kernel-modules 615.71.09.
 # Adapted from Morrowmake/cmpunlocker (p2p-ecc branch, based on amoghmunikote/cmpunlocker).
 # - Opens TRAP31_PLM (0x0012277c) via SEC2 Booter only when ForceP2P regkey enables READ or WRITE.
+#   For converted 0x20B5 cards whose silicon still carries P2P_SECURE=1 (0x00821030) and locked
+#   NV_P2P_PLM (0x0013affc != 0xffffffff), performs a minimal 3-PLM (WPR_CFG, WPR, TRAP31_PLM)
+#   unlock + WPR2 teardown without altering FB/SM/PCIe/ECC; genuine factory A100s (0x00821030==0)
+#   are left completely untouched.
 # - Forces pcieP2PReadCaps/pcieP2PWriteCaps to OK for 0x20C2/0x2082 only if TRAP31_PLM == 0xFFFFFFFF.
 # - Arms PRI decode trap 31 around kbusSetupMailboxes_GM200 RPCs and restores it immediately after.
-# Verified on 4x FF-unlocked 80 GiB CMP 170HX (EPYC, PCIe Gen4 x16, ECC Enabled):
-#   12/12 alias-proof cudaMemcpyPeer + 12/12 direct SM remote load/store PASS,
-#   20.2-26.0 GB/s uni, 48.3-49.7 GB/s bidir, 96.6 GB/s 4-GPU ring, 3.3 us latency, 0 Xids.
+# Verified on 4x CMP 170HX AND mixed 1x converted A100 (20B5) + 3x CMP 170HX (20C2):
+#   12/12 alias-proof cudaMemcpyPeer PASS (20.2-24.1 GB/s uni), 0 Xids, 0 AER.
 --- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
 +++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-@@ -5666,12 +5666,15 @@
+@@ -138,6 +138,32 @@
+             devId == SEC2_POSTBL_TIMING_CMP_170HX_10GB_PCI_DEVICE_ID);
+ }
+ 
++#define SEC2_POSTBL_TIMING_A100_80GB_PCIE_PCI_DEVICE_ID 0x20B5
++#define CMP_P2P_SECURE_FUSE_REG                         0x00821030U
++#define CMP_P2P_PLM_REG                                 0x0013affcU
++#define CMP_TRAP31_PLM_REG_GSP                          0x0012277cU
++
++static NvBool
++_kgspConvertedA100P2pOnly(OBJGPU *pGpu)
++{
++    NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
++    NvU32 forceP2P = 0;
++
++    if (devId != SEC2_POSTBL_TIMING_A100_80GB_PCIE_PCI_DEVICE_ID)
++        return NV_FALSE;
++
++    if (osReadRegistryDword(pGpu, NV_REG_STR_CL_FORCE_P2P, &forceP2P) != NV_OK)
++        return NV_FALSE;
++
++    if (!FLD_TEST_DRF(_REG_STR, _CL_FORCE_P2P, _READ, _ENABLE, forceP2P) &&
++        !FLD_TEST_DRF(_REG_STR, _CL_FORCE_P2P, _WRITE, _ENABLE, forceP2P))
++        return NV_FALSE;
++
++    return (GPU_REG_RD32(pGpu, CMP_P2P_SECURE_FUSE_REG) != 0) &&
++           (GPU_REG_RD32(pGpu, CMP_P2P_PLM_REG) != 0xFFFFFFFFU) &&
++           (GPU_REG_RD32(pGpu, CMP_TRAP31_PLM_REG_GSP) != 0xFFFFFFFFU);
++}
++
+ //
+ // Per-card FB geometry for the 8 GB CMP 170HX (0x20C2).
+ //
+@@ -5624,7 +5650,7 @@
+     *pbRetry = NV_FALSE;
+ 
+     // Fail early if WPR2 is up
+-    if (!_kgspSec2PostblTimingEnabled(pGpu) && kgspIsWpr2Up_HAL(pGpu, pKernelGsp) &&
++    if (!_kgspSec2PostblTimingEnabled(pGpu) && !_kgspConvertedA100P2pOnly(pGpu) && kgspIsWpr2Up_HAL(pGpu, pKernelGsp) &&
+         (!pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION)))
+     {
+         NV_PRINTF(LEVEL_ERROR, "unexpected WPR2 already up, cannot proceed with booting GSP\n");
+@@ -5666,12 +5692,15 @@
          NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
          NvU32 plmIdx, attempt;
          NV_STATUS plmStatus;
@@ -24,7 +71,7 @@
              { 0x00088ff4U, 0xffffffffU, "XVE" },
              { 0x00088ab4U, 0xffffffffU, "XVE_B" },
              { 0x00088ff8U, 0xffffffffU, "XVE_C" },
-@@ -5688,9 +5691,17 @@
+@@ -5688,9 +5717,17 @@
                    "SEC2_DEBUG: saved WPR2 lo=0x%08x hi=0x%08x\n",
                    wpr2Lo, wpr2Hi);
  
@@ -43,6 +90,89 @@
              for (attempt = 0; attempt < 2 && !opened; attempt++)
              {
                  GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
+@@ -6130,6 +6167,73 @@
+                   SEC2_POSTBL_TIMING_WPR_META(pKernelGsp)->gspFwHeapOffset,
+                   SEC2_POSTBL_TIMING_WPR_META(pKernelGsp)->gspFwHeapSize);
+     }
++    else if (_kgspConvertedA100P2pOnly(pGpu))
++    {
++        static const struct { NvU32 addr; NvU32 value; const char *name; } a100PlmTable[] = {
++            { 0x001fa7ccU, 0xfffff0ffU, "WPR_CFG" },
++            { 0x001fa7c4U, 0xffffffffU, "WPR" },
++            { CMP_TRAP31_PLM_REG_GSP, 0xffffffffU, "TRAP31_PLM" },
++        };
++        NvU32 wpr2Lo = GPU_REG_RD32(pGpu, 0x001fa824U);
++        NvU32 wpr2Hi = GPU_REG_RD32(pGpu, 0x001fa828U);
++        NvU32 plmIdx, attempt;
++        NV_STATUS plmStatus;
++
++        if (wpr2Lo <= wpr2Hi)
++        {
++            wpr2Lo = 0xffffffffU;
++            wpr2Hi = 0x00000000U;
++        }
++
++        for (plmIdx = 0; plmIdx < NV_ARRAY_ELEMENTS(a100PlmTable); plmIdx++)
++        {
++            NvBool opened = NV_FALSE;
++
++            for (attempt = 0; attempt < 2 && !opened; attempt++)
++            {
++                GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++                GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++
++                plmStatus = kgspSec2PostblTimingRefillPayload(pGpu, pKernelGsp,
++                    a100PlmTable[plmIdx].addr, a100PlmTable[plmIdx].value);
++                if (plmStatus != NV_OK)
++                    continue;
++
++                plmStatus = kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp,
++                    memdescGetPhysAddr(SEC2_POSTBL_TIMING_WPR_META_DESC(pKernelGsp), AT_GPU, 0));
++
++                {
++                    NvU32 regVal = GPU_REG_RD32(pGpu, a100PlmTable[plmIdx].addr);
++                    NV_PRINTF(LEVEL_ERROR,
++                              "SEC2_DEBUG: A100(20b5) PLM[%u] %s(0x%x) attempt=%u status=0x%x reg=0x%08x\n",
++                              plmIdx, a100PlmTable[plmIdx].name,
++                              a100PlmTable[plmIdx].addr, attempt, plmStatus, regVal);
++
++                    if (regVal == a100PlmTable[plmIdx].value)
++                        opened = NV_TRUE;
++                }
++            }
++            if (!opened)
++                NV_PRINTF(LEVEL_ERROR,
++                          "SEC2_DEBUG: A100(20b5) FAILED to open %s after 2 attempts\n",
++                          a100PlmTable[plmIdx].name);
++        }
++
++        // Tear down temporary WPR2 raised by the booter payload before normal GSP boot
++        GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++        GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++        GPU_REG_WR32(pGpu, 0x001fa80cU, GPU_REG_RD32(pGpu, 0x001fa80cU) & ~0x10U);
++
++        plmStatus = kgspSec2PostblTimingRebuildStockSignature(pGpu, pKernelGsp);
++        if (plmStatus != NV_OK)
++        {
++            NV_PRINTF(LEVEL_ERROR,
++                      "SEC2_DEBUG: A100(20b5) rebuild stock signature failed: 0x%x\n", plmStatus);
++            return plmStatus;
++        }
++
++        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kgspPopulateWprMeta_HAL(pGpu, pKernelGsp, pGspFw));
++    }
+ 
+     // Release the API lock if relaxed locking for parallel init is enabled
+     NvBool bRelaxedLocking = _kgspShouldRelaxGspInitLocking(pGpu);
+@@ -7110,7 +7214,7 @@
+ {
+     NV_STATUS status = NV_OK;
+     NvU8 *pSignatureVa = NULL;
+-    NvBool bPostbl = _kgspSec2PostblTimingEnabled(pGpu);
++    NvBool bPostbl = _kgspSec2PostblTimingEnabled(pGpu) || _kgspConvertedA100P2pOnly(pGpu);
+     NvU64 sigSize = bPostbl ? SEC2_POSTBL_TIMING_SIGNATURE_SIZE
+                             : NV_ALIGN_UP(pGspFw->signatureSize, 256);
+     NvU64 flags = MEMDESC_FLAGS_NONE;
 --- a/src/nvidia/src/kernel/gpu/gpu.c
 +++ b/src/nvidia/src/kernel/gpu/gpu.c
 @@ -2530,6 +2530,31 @@
@@ -79,7 +209,7 @@
  
 --- a/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm200.c
 +++ b/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm200.c
-@@ -49,6 +49,102 @@
+@@ -49,6 +49,109 @@
   *
   * @return void
   */
@@ -113,7 +243,14 @@
 +{
 +    NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
 +
-+    return (devId == 0x20C2) || (devId == 0x2082);
++    if ((devId == 0x20C2) || (devId == 0x2082))
++        return NV_TRUE;
++
++    if (devId == 0x20B5)
++        return (GPU_REG_RD32(pGpu, 0x00821030U) != 0) &&
++               (GPU_REG_RD32(pGpu, 0x0013affcU) != 0xFFFFFFFFU);
++
++    return NV_FALSE;
 +}
 +
 +static void
@@ -182,7 +319,7 @@
  void
  kbusSetupMailboxes_GM200
  (
-@@ -71,6 +167,8 @@
+@@ -71,6 +174,8 @@
      RM_API *pRmApi1     = GPU_GET_PHYSICAL_RMAPI(pGpu1);
      NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL_PARAMS  params0 = {0};
      NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE_PARAMS params1 = {0};
@@ -191,7 +328,7 @@
      NV_STATUS status;
  
      NV_ASSERT_OR_RETURN_VOID(local2Remote < P2P_MAX_NUM_PEERS);
-@@ -113,6 +211,7 @@
+@@ -113,6 +218,7 @@
      NV_ASSERT((remoteWMBoxAddrU64 & 0xFFFF) == 0);
  
      // Setup PCIE P2P Mailbox on local GPU
@@ -199,7 +336,7 @@
      params0.local2Remote                = local2Remote;
      params0.remote2Local                = remote2Local;
      params0.localP2PDomainRemoteAddr    = localP2PDomainRemoteAddr;
-@@ -127,9 +226,11 @@
+@@ -127,9 +233,11 @@
                                NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL,
                                &params0,
                                sizeof(NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL_PARAMS));
@@ -211,7 +348,7 @@
      params1.local2Remote                = local2Remote;
      params1.remote2Local                = remote2Local;
      params1.localP2PDomainRemoteAddr    = localP2PDomainRemoteAddr;
-@@ -146,6 +247,7 @@
+@@ -146,6 +254,7 @@
      NV_ASSERT(status == NV_OK);
  
      kbusWriteP2PWmbTag_HAL(pGpu1, pKernelBus1, remote2Local, params0.p2pWmbTag);

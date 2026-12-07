@@ -10,6 +10,7 @@ This branch adds verified **cold-boot native PCIe Gen4 x16** and **12-pair hardw
   - Calls `NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED` in `kernel_bif.c` (`kbifStaticInfoInit_IMPL`) so GSP-RM natively trains PCIe Gen4 x16 (`bPcieGen4Capable=1`).
 - `driver/patches/p2p-unlock.patch` (adapted from `Morrowmake/cmpunlocker` `p2p-ecc` / `amoghmunikote/cmpunlocker`)
   - Opens `TRAP31_PLM` (`0x0012277c = 0xffffffff`) via SEC2 Booter **only** when `ForceP2P` enables READ or WRITE.
+  - Also supports fuse-converted CMP 170HX → A100 80GB PCIe (`0x20B5`) cards whose silicon still carries `P2P_SECURE=1` (`0x00821030 != 0`) and locked `NV_P2P_PLM` (`0x0013affc != 0xffffffff`), using a minimal 3-PLM (`WPR_CFG`, `WPR`, `TRAP31_PLM`) unlock + WPR2 teardown while leaving genuine factory A100s (`0x00821030 == 0`) untouched.
   - Forces `pcieP2PReadCaps` / `pcieP2PWriteCaps` to `0` (OK) for `0x20C2`/`0x2082` **only** when `TRAP31_PLM == 0xffffffff`.
   - Arms PRI decode trap 31 around `kbusSetupMailboxes_GM200` setup RPCs and immediately restores it.
   - Zero UVM modifications; fully compatible with 80 GiB HBM2e, ECC Enabled, and cold-boot Gen4 promotion.
