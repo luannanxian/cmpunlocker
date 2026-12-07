@@ -71,6 +71,7 @@ PATCH_ORDER=(
     pcie-gen2.patch
     pcie-gen2-probe-retrain.patch
     pcie-gen4-unlocked.patch
+    p2p-unlock.patch
     name-string.patch
     bar1-resize-unlock.patch
     cmp-sku-mask.patch

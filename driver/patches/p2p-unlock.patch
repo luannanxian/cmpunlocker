@@ -1,0 +1,221 @@
+# Trap-31 Mailbox P2P unlock for CMP 170HX (10de:20c2 / 10de:2082) on open-gpu-kernel-modules 615.71.09.
+# Adapted from Morrowmake/cmpunlocker (p2p-ecc branch, based on amoghmunikote/cmpunlocker).
+# - Opens TRAP31_PLM (0x0012277c) via SEC2 Booter only when ForceP2P regkey enables READ or WRITE.
+# - Forces pcieP2PReadCaps/pcieP2PWriteCaps to OK for 0x20C2/0x2082 only if TRAP31_PLM == 0xFFFFFFFF.
+# - Arms PRI decode trap 31 around kbusSetupMailboxes_GM200 RPCs and restores it immediately after.
+# Verified on 4x FF-unlocked 80 GiB CMP 170HX (EPYC, PCIe Gen4 x16, ECC Enabled):
+#   12/12 alias-proof cudaMemcpyPeer + 12/12 direct SM remote load/store PASS,
+#   20.2-26.0 GB/s uni, 48.3-49.7 GB/s bidir, 96.6 GB/s 4-GPU ring, 3.3 us latency, 0 Xids.
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -5666,12 +5666,15 @@
+         NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
+         NvU32 plmIdx, attempt;
+         NV_STATUS plmStatus;
++        NvU32 forceP2P = 0;
++        (void)devId;
+ 
+         static const struct { NvU32 addr; NvU32 value; const char *name; } plmTable[] = {
+             { 0x001fa7ccU, 0xfffff0ffU, "WPR_CFG" },
+             { 0x009a0148U, 0xffffffffU, "FBPA" },
+             { 0x001fa7c4U, 0xffffffffU, "WPR" },
+             { 0x00823804U, 0xffffffffU, "FEAT" },
++            { 0x0012277cU, 0xffffffffU, "TRAP31_PLM" },
+             { 0x00088ff4U, 0xffffffffU, "XVE" },
+             { 0x00088ab4U, 0xffffffffU, "XVE_B" },
+             { 0x00088ff8U, 0xffffffffU, "XVE_C" },
+@@ -5688,9 +5691,17 @@
+                   "SEC2_DEBUG: saved WPR2 lo=0x%08x hi=0x%08x\n",
+                   wpr2Lo, wpr2Hi);
+ 
+-        for (plmIdx = 0; plmIdx < 12; plmIdx++)
++        if (osReadRegistryDword(pGpu, NV_REG_STR_CL_FORCE_P2P, &forceP2P) != NV_OK)
++            forceP2P = 0;
++
++        for (plmIdx = 0; plmIdx < NV_ARRAY_ELEMENTS(plmTable); plmIdx++)
+         {
+             NvBool opened = NV_FALSE;
++
++            if ((plmTable[plmIdx].addr == 0x0012277cU) &&
++                !FLD_TEST_DRF(_REG_STR, _CL_FORCE_P2P, _READ, _ENABLE, forceP2P) &&
++                !FLD_TEST_DRF(_REG_STR, _CL_FORCE_P2P, _WRITE, _ENABLE, forceP2P))
++                continue;
+             for (attempt = 0; attempt < 2 && !opened; attempt++)
+             {
+                 GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
+--- a/src/nvidia/src/kernel/gpu/gpu.c
++++ b/src/nvidia/src/kernel/gpu/gpu.c
+@@ -2530,6 +2530,31 @@
+ 
+     pGpu->pcieP2PReadCaps = p2pCapsParams.p2pReadCapsStatus;
+     pGpu->pcieP2PWriteCaps = p2pCapsParams.p2pWriteCapsStatus;
++
++    {
++        NvU32 cmpDevId = pGpu->idInfo.PCIDeviceID >> 16;
++
++        if ((cmpDevId == 0x20C2) || (cmpDevId == 0x2082))
++        {
++            NvU32 trapPlm = GPU_REG_RD32(pGpu, 0x0012277cU);
++
++            if (trapPlm == 0xFFFFFFFFU)
++            {
++                pGpu->pcieP2PReadCaps  = 0;
++                pGpu->pcieP2PWriteCaps = 0;
++                NV_PRINTF(LEVEL_ERROR,
++                          "CMPUNLOCK: PCIe P2P caps forced to OK (devid 0x%04x)\n",
++                          cmpDevId);
++            }
++            else
++            {
++                NV_PRINTF(LEVEL_ERROR,
++                          "CMPUNLOCK: P2P left unsupported, trap31 PLM 0x%08x is "
++                          "not writable so the mailbox cannot be programmed\n",
++                          trapPlm);
++            }
++        }
++    }
+     pGpu->bPcieP2PSkipChipsetCheck = p2pCapsParams.bSkipChipsetCheck;
+ }
+ 
+--- a/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm200.c
++++ b/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm200.c
+@@ -49,6 +49,102 @@
+  *
+  * @return void
+  */
++#define CMP_TRAP31_MATCH_REG   0x0012247cU
++#define CMP_TRAP31_MASK_REG    0x001224fcU
++#define CMP_TRAP31_DATA1_REG   0x0012257cU
++#define CMP_TRAP31_DATA2_REG   0x001225fcU
++#define CMP_TRAP31_ACTION_REG  0x0012267cU
++#define CMP_TRAP31_CFG_REG     0x001226fcU
++#define CMP_TRAP31_PLM_REG     0x0012277cU
++
++#define CMP_TRAP31_P2P_MATCH   0x00139000U
++#define CMP_TRAP31_P2P_MASK    0xfc000fffU
++#define CMP_TRAP31_P2P_DATA1   0xc0000000U
++#define CMP_TRAP31_P2P_CFG     0x0001c010U
++#define CMP_TRAP31_SET_PRIV    0x00100000U
++
++typedef struct
++{
++    NvU32  match;
++    NvU32  mask;
++    NvU32  data1;
++    NvU32  data2;
++    NvU32  action;
++    NvU32  cfg;
++    NvBool valid;
++} CMP_P2P_TRAP;
++
++static NvBool
++_cmpIsCmpGpu(OBJGPU *pGpu)
++{
++    NvU32 devId = pGpu->idInfo.PCIDeviceID >> 16;
++
++    return (devId == 0x20C2) || (devId == 0x2082);
++}
++
++static void
++_cmpP2PTrapRestore(OBJGPU *pGpu, CMP_P2P_TRAP *pState)
++{
++    if ((pState == NULL) || !pState->valid)
++        return;
++
++    GPU_REG_WR32(pGpu, CMP_TRAP31_ACTION_REG, 0);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_CFG_REG,    pState->cfg);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_DATA2_REG,  pState->data2);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_DATA1_REG,  pState->data1);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_MASK_REG,   pState->mask);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_MATCH_REG,  pState->match);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_ACTION_REG, pState->action);
++    pState->valid = NV_FALSE;
++}
++
++static void
++_cmpP2PTrapArm(OBJGPU *pGpu, CMP_P2P_TRAP *pState)
++{
++    NvU32 plm;
++
++    pState->valid = NV_FALSE;
++
++    if (!_cmpIsCmpGpu(pGpu))
++        return;
++
++    plm = GPU_REG_RD32(pGpu, CMP_TRAP31_PLM_REG);
++    if (plm != 0xFFFFFFFFU)
++    {
++        NV_PRINTF(LEVEL_ERROR,
++                  "CMPUNLOCK: P2P trap31 not writable (PLM 0x%08x); continuing "
++                  "without it\n", plm);
++        return;
++    }
++
++    pState->match  = GPU_REG_RD32(pGpu, CMP_TRAP31_MATCH_REG);
++    pState->mask   = GPU_REG_RD32(pGpu, CMP_TRAP31_MASK_REG);
++    pState->data1  = GPU_REG_RD32(pGpu, CMP_TRAP31_DATA1_REG);
++    pState->data2  = GPU_REG_RD32(pGpu, CMP_TRAP31_DATA2_REG);
++    pState->action = GPU_REG_RD32(pGpu, CMP_TRAP31_ACTION_REG);
++    pState->cfg    = GPU_REG_RD32(pGpu, CMP_TRAP31_CFG_REG);
++    pState->valid  = NV_TRUE;
++
++    GPU_REG_WR32(pGpu, CMP_TRAP31_ACTION_REG, 0);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_DATA1_REG,  CMP_TRAP31_P2P_DATA1);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_DATA2_REG,  0);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_CFG_REG,    CMP_TRAP31_P2P_CFG);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_MATCH_REG,  CMP_TRAP31_P2P_MATCH);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_MASK_REG,   CMP_TRAP31_P2P_MASK);
++    GPU_REG_WR32(pGpu, CMP_TRAP31_ACTION_REG, CMP_TRAP31_SET_PRIV);
++
++    if ((GPU_REG_RD32(pGpu, CMP_TRAP31_MATCH_REG)  != CMP_TRAP31_P2P_MATCH) ||
++        (GPU_REG_RD32(pGpu, CMP_TRAP31_MASK_REG)   != CMP_TRAP31_P2P_MASK)  ||
++        (GPU_REG_RD32(pGpu, CMP_TRAP31_DATA1_REG)  != CMP_TRAP31_P2P_DATA1) ||
++        (GPU_REG_RD32(pGpu, CMP_TRAP31_CFG_REG)    != CMP_TRAP31_P2P_CFG)   ||
++        (GPU_REG_RD32(pGpu, CMP_TRAP31_ACTION_REG) != CMP_TRAP31_SET_PRIV))
++    {
++        NV_PRINTF(LEVEL_ERROR,
++                  "CMPUNLOCK: P2P trap31 did not take; continuing without it\n");
++        _cmpP2PTrapRestore(pGpu, pState);
++    }
++}
++
+ void
+ kbusSetupMailboxes_GM200
+ (
+@@ -71,6 +167,8 @@
+     RM_API *pRmApi1     = GPU_GET_PHYSICAL_RMAPI(pGpu1);
+     NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL_PARAMS  params0 = {0};
+     NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE_PARAMS params1 = {0};
++    CMP_P2P_TRAP localTrap = {0};
++    CMP_P2P_TRAP remoteTrap = {0};
+     NV_STATUS status;
+ 
+     NV_ASSERT_OR_RETURN_VOID(local2Remote < P2P_MAX_NUM_PEERS);
+@@ -113,6 +211,7 @@
+     NV_ASSERT((remoteWMBoxAddrU64 & 0xFFFF) == 0);
+ 
+     // Setup PCIE P2P Mailbox on local GPU
++    _cmpP2PTrapArm(pGpu0, &localTrap);
+     params0.local2Remote                = local2Remote;
+     params0.remote2Local                = remote2Local;
+     params0.localP2PDomainRemoteAddr    = localP2PDomainRemoteAddr;
+@@ -127,9 +226,11 @@
+                               NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL,
+                               &params0,
+                               sizeof(NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL_PARAMS));
++    _cmpP2PTrapRestore(pGpu0, &localTrap);
+     NV_ASSERT(status == NV_OK);
+ 
+     // Setup PCIE P2P Mailbox on remote GPU
++    _cmpP2PTrapArm(pGpu1, &remoteTrap);
+     params1.local2Remote                = local2Remote;
+     params1.remote2Local                = remote2Local;
+     params1.localP2PDomainRemoteAddr    = localP2PDomainRemoteAddr;
+@@ -146,6 +247,7 @@
+     NV_ASSERT(status == NV_OK);
+ 
+     kbusWriteP2PWmbTag_HAL(pGpu1, pKernelBus1, remote2Local, params0.p2pWmbTag);
++    _cmpP2PTrapRestore(pGpu1, &remoteTrap);
+ }
+ 
+ void
