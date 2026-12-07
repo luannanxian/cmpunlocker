@@ -50,8 +50,14 @@ fi
 log "Cold-boot Gen3 detected on all GPUs; performing one-shot safe reload for native GSP-RM Gen4 x16..."
 touch "$STAMP"
 
-# Make sure no GPU clients or udev triggers race during rmmod
-systemctl stop 170hx-hotspot-expiry.timer 170hx-hotspot-expiry.service coolercontrold 2>/dev/null || true
+# Only stop monitoring units if they are already active (avoid cancelling pending boot jobs)
+STOPPED_UNITS=()
+for u in 170hx-hotspot-expiry.timer 170hx-hotspot-expiry.service coolercontrold.service; do
+    if systemctl is-active --quiet "$u" 2>/dev/null; then
+        systemctl stop "$u" 2>/dev/null || true
+        STOPPED_UNITS+=("$u")
+    fi
+done
 udevadm control --stop-exec-queue 2>/dev/null || true
 trap "udevadm control --start-exec-queue 2>/dev/null || true" EXIT
 
@@ -73,4 +79,7 @@ log "Post-reload GPU state:"
 echo "$OUT2" | while read -r line; do log "  $line"; done
 
 udevadm control --start-exec-queue 2>/dev/null || true
+for u in "${STOPPED_UNITS[@]}"; do
+    systemctl start "$u" 2>/dev/null || true
+done
 trap - EXIT
