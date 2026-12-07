@@ -16,9 +16,9 @@ This branch adds verified **cold-boot native PCIe Gen4 x16** and **12-pair hardw
 
 ## 2. Cold-Boot Native Gen4 x16 Service
 
-On cold boot, `PL_LINK_RATE` (`0x0008c1c0`) starts with hardware status bit 20 set (`0x00140036`), causing GSP-RM's first initialization to report `bPcieGen4Capable=0` (Gen3). After a single clean driver unload/reload from Gen3, bit 20 clears and GSP-RM natively reports `bPcieGen4Capable=1` and trains Gen4 x16 (`nvidia-smi` reports `4, 4, 16`).
+On cold boot, `PL_LINK_RATE` (`0x0008c1c0`) starts with hardware status bit 20 set (`0x00140036`), causing GSP-RM's first initialization to report `bPcieGen4Capable=0` (Gen3). After a single clean per-GPU PCI unbind/rebind from Gen3, bit 20 clears and GSP-RM natively reports `bPcieGen4Capable=1` and trains Gen4 x16 (`nvidia-smi` reports `4, 4, 16`).
 
-Install the one-shot systemd unit so promotion runs automatically before Docker/monitoring services (and refuses to unload if any GPU is already at Gen4):
+Install the one-shot systemd unit so promotion runs automatically before Docker/monitoring services. The script inspects each GPU individually and promotes **only** eligible non-Gen4 CMP 170HX (`0x20c2`) GPUs on Gen4-enabled root ports via `/sys/bus/pci/drivers/nvidia/{unbind,bind}` — without unloading `nvidia.ko` and without touching any GPU already at Gen4 or any non-`0x20c2` GPU (e.g., an A100 `0x20b5` in a mixed rig):
 
 ```bash
 sudo install -m 755 tools/cmp170hx-gen4-boot.sh /usr/local/sbin/cmp170hx-gen4-boot.sh
