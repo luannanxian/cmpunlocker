@@ -1,0 +1,13 @@
+[Unit]
+Description=Set HBM2e PLL to 1728 MHz on fuse-converted A100 80GB PCIe (0x20B5)
+After=systemd-modules-load.service systemd-udevd.service local-fs.target cmp170hx-gen4-boot.service
+Before=docker.service containerd.service dsv41-model.service vllm-console-control.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/a100-hbm-clock 1728
+ExecStop=/usr/local/sbin/a100-hbm-clock 1512
+
+[Install]
+WantedBy=multi-user.target

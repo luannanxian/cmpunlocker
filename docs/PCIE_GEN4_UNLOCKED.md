@@ -59,5 +59,33 @@ Platform: AMD EPYC (4× direct CPU Root Ports), Debian 13 (`6.12.101+deb13-amd64
   - Unidirectional (12 pairs): **20.20–26.04 GB/s**
   - Bidirectional (6 pairs): **48.27–49.69 GB/s aggregate (24.14–24.85 GB/s/dir)**
   - 4-GPU concurrent ring (`0→1→2→3→0`): **96.63 GB/s aggregate (24.16 GB/s/link)**
+
+## 5. Reversible 1728 MHz HBM2e PLL Boost for Converted A100 (`0x20B5`)
+
+Official A100 80GB PCIe VBIOS (`92.00.A0.00.03`) runs HBM2e at **1512 MHz** (`ndiv=56`, measured ~1668.7 GB/s), whereas the same CMP 170HX silicon runs stock at **1728 MHz** (`ndiv=64`, measured ~1962–1977 GB/s). Because `p2p-unlock.patch` opens `TRAP31_PLM` (`0x0012277c = 0xffffffff`) on converted `0x20B5` GPUs (`0x00821030 != 0`), `tools/a100-hbm-ctl` provides a safe, reversible PLL controller:
+
+- Uses Trap 31 to unlock `HBM_PLL_PLM` (`0x009a3c7c = 0xffffffff`) and immediately restores Trap 31.
+- Steps `ndiv` smoothly by ±2 (±54 MHz/step, same `mdiv=1, pldiv=1`, no bypass) between **1512 MHz** (`0x00013801`) and **1728 MHz** (`0x00014001`), verifying lock across all 20 active FBPAs at every step with automatic rollback on timeout.
+- Skips genuine factory A100 cards (`0x00821030 == 0`).
+- Measured on converted `0x20B5` (`112 SM`, ECC Enabled): **1668.7 GB/s → 1943.5 GB/s (+16.5%)**, 0 ECC errors, 0 Xids (`nvidia-smi` continues to display the VBIOS nominal `1512 MHz`; use `a100-hbm-clock status` to read the real hardware PLL register `0x00903c98`).
+
+Build, install, and enable at boot:
+
+```bash
+make -C tools/a100-hbm-ctl install
+sudo install -m 755 tools/a100-hbm-clock.sh /usr/local/sbin/a100-hbm-clock
+sudo install -m 644 systemd/a100-hbm-1728.service /etc/systemd/system/a100-hbm-1728.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now a100-hbm-1728.service
+```
+
+Runtime commands:
+
+```bash
+sudo a100-hbm-clock status   # Read real hardware PLL_COEFF (0x903c98)
+sudo a100-hbm-clock 1728     # Step smoothly to 1728 MHz (0x00014001)
+sudo a100-hbm-clock 1512     # Revert smoothly to stock 1512 MHz (0x00013801)
+sudo systemctl disable --now a100-hbm-1728.service  # Disable boot boost & revert to 1512 MHz
+```
   - 4B P2P latency: **3.25–3.40 µs**
 - **Health**: 0 Xids, 0 AER errors, 0 ECC uncorrectable errors
